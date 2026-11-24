@@ -1,7 +1,11 @@
 package org.dmc3port;
 
+import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -25,15 +29,27 @@ public class DMC3Activity extends SDLActivity {
         return new File(Environment.getExternalStorageDirectory(), "DMC3").getAbsolutePath();
     }
 
-    // "acesso a todos os arquivos" (Android 11+), necessário para usar a pasta DMC3
+    // acesso à pasta DMC3: "acesso a todos os arquivos" no Android 11+, a permissão de armazenamento no Android 10
     public static boolean hasAllFilesAccess() {
-        return Environment.isExternalStorageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        Context context = getContext();
+        return context != null
+                && context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
-    // abre a tela do sistema onde o usuário libera o acesso para este app
+    // Android 11+: abre a tela do sistema onde o usuário libera o acesso; Android 10: o pedido de permissão comum
     public static void requestAllFilesAccess() {
         Context context = getContext();
         if (context == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            if (context instanceof Activity) {
+                ((Activity) context).requestPermissions(new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE }, 1);
+            }
             return;
         }
         Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,

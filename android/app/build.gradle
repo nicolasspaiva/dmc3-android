@@ -10,13 +10,13 @@ android {
     ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId "org.dmc3port"
-        minSdkVersion 30
+        minSdkVersion 29
         targetSdkVersion 35
-        versionCode 3
-        versionName "1.1"
+        versionCode 4
+        versionName "1.2"
         externalNativeBuild {
             cmake {
-                arguments "-DANDROID_PLATFORM=android-30", "-DANDROID_STL=c++_static"
+                arguments "-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_static"
                 // -Pabis=x86_64 compila só uma arquitetura (o emulador), mais rápido nos testes
                 abiFilters(*(project.hasProperty('abis') ? project.abis.split(',') : ['x86_64', 'arm64-v8a']))
             }

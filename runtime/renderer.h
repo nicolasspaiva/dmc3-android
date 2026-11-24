@@ -74,10 +74,10 @@ namespace renderer
         std::vector<float> data;
         uint32_t version = 0;
         uint32_t glBuffer = 0, glVersion = ~0u;
-        // dados que mudam (DrawVerticesUP, ou vértices que o jogo reescreve): vão para o buffer circular do renderer;
+        // dados que mudam (DrawVerticesUP, ou vértices que o jogo reescreve): vão para um conjunto de buffers que gira;
         // os que se repetem iguais em quadros seguidos ganham buffer próprio
         bool transient = false;
-        uint32_t ringOffset = 0, ringVersion = ~0u, ringGeneration = ~0u;   // onde e qual versão está no circular
+        uint32_t ringOffset = 0, ringVersion = ~0u, ringGeneration = 0;   // buffer do conjunto, versão e número do envio
     };
 
     // índices de um desenho (0xFFFFFFFF reinicia a tira), com o mesmo esquema de versão

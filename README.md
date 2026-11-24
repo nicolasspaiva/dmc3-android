@@ -10,7 +10,7 @@ reimplementados nativamente (OpenGL ES 3, SDL3, FFmpeg). Não há emulação.
 > **Você precisa ter o jogo.** O APK **não traz nenhum arquivo do jogo** (modelos, fases, sons, vídeos). Na primeira
 > execução, você copia os arquivos da sua própria cópia da *Devil May Cry HD Collection* do Xbox 360.
 
-Testado num Samsung Galaxy S25 FE (60 fps). Requer Android 11 ou mais novo, ARM64 e OpenGL ES 3.0.
+Testado num Samsung Galaxy S25 FE (60 fps). Requer Android 10 ou mais novo, ARM64 e OpenGL ES 3.0.
 
 ---
 
@@ -35,8 +35,9 @@ saves e as configurações continuam.
 
 1. **Baixe e instale o APK.** Na primeira vez, o Android pede para permitir "instalar apps desconhecidos" no navegador
    ou no gerenciador de arquivos.
-2. **Abra o app e permita o "acesso a todos os arquivos".** O app abre a tela do sistema. Ative a opção e volte ao
-   jogo. Essa permissão serve **só** para o app usar a pasta `DMC3` da memória interna (veja [Saves](#saves)).
+2. **Abra o app e permita o acesso aos arquivos.** No Android 11 ou mais novo, o app abre a tela "acesso a todos os
+   arquivos": ative a opção e volte ao jogo. No Android 10, aparece o pedido de permissão de armazenamento comum. Essa
+   permissão serve **só** para o app usar a pasta `DMC3` da memória interna (veja [Saves](#saves)).
 3. **Copie os arquivos do jogo** para `Memória interna/DMC3/`, pelo PC (cabo USB) ou pelo gerenciador de arquivos do
    celular:
 

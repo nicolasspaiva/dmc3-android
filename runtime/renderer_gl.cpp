@@ -65,7 +65,6 @@ namespace renderer
         X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray)                        \
         X(PFNGLGENBUFFERSPROC, glGenBuffers)                                  \
         X(PFNGLDELETEBUFFERSPROC, glDeleteBuffers)                            \
-        X(PFNGLBUFFERSUBDATAPROC, glBufferSubData)                            \
         X(PFNGLBINDBUFFERPROC, glBindBuffer)                                  \
         X(PFNGLBUFFERDATAPROC, glBufferData)                                  \
         X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)                \
@@ -868,38 +867,33 @@ namespace renderer
             const VertexStream* stream = i < count ? call.streams[i] : nullptr;
             if (stream && stream->transient)
             {
-                // dados de um desenho só: anexados num buffer circular grande (reespecificar o mesmo buffer pequeno a
-                // cada desenho obriga o driver a esperar a GPU)
+                // dados de um desenho só: cada envio vai para o próximo buffer de um conjunto que gira, sempre com
+                // glBufferData (o driver troca o armazenamento sem esperar a GPU). A v1.1 escrevia com glBufferSubData
+                // num buffer circular de 4 MB, e no Mali isso copiava o buffer inteiro a cada desenho (2-7 quadros/s)
                 auto& s = const_cast<VertexStream&>(*stream);
-                static GLuint ring = 0;
-                static size_t ringUsed = 0;
-                static uint32_t ringGeneration = 0;   // muda a cada buffer novo: o que estava no anterior precisa ir de novo
-                constexpr size_t RingSize = 4 << 20;
+                constexpr uint32_t PoolSize = 1024;
+                static GLuint pool[PoolSize] = {};
+                static uint32_t uploadCount = 0;   // envios feitos: um buffer é reaproveitado depois de PoolSize envios
                 size_t bytes = s.data.size() * sizeof(float);
-                if (!ring)
+                bool stillThere = s.ringVersion == s.version && uploadCount - s.ringGeneration < PoolSize;
+                if (!stillThere)
                 {
-                    glGenBuffers(1, &ring);
-                    glBindBuffer(GL_ARRAY_BUFFER, ring);
-                    glBufferData(GL_ARRAY_BUFFER, RingSize, nullptr, GL_STREAM_DRAW);
-                }
-                glBindBuffer(GL_ARRAY_BUFFER, ring);
-                if ((s.ringVersion != s.version || s.ringGeneration != ringGeneration) && bytes <= RingSize)
-                {
-                    if (ringUsed + bytes > RingSize)
-                    {
-                        glBufferData(GL_ARRAY_BUFFER, RingSize, nullptr, GL_STREAM_DRAW);   // buffer novo; o velho fica com a GPU
-                        ringUsed = 0;
-                        ringGeneration++;
-                    }
-                    glBufferSubData(GL_ARRAY_BUFFER, GLintptr(ringUsed), GLsizeiptr(bytes), s.data.data());
-                    s.ringOffset = uint32_t(ringUsed);
-                    ringUsed = (ringUsed + bytes + 255) & ~size_t(255);
+                    GLuint& buffer = pool[uploadCount % PoolSize];
+                    if (!buffer)
+                        glGenBuffers(1, &buffer);
+                    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+                    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), s.data.data(), GL_STREAM_DRAW);
+                    s.ringOffset = buffer;   // aqui: qual buffer do conjunto tem os dados
                     s.ringVersion = s.version;
-                    s.ringGeneration = ringGeneration;
+                    s.ringGeneration = uploadCount++;
                     gpu::profile.uploads++;
                     gpu::profile.uploadBytes += bytes;
                 }
-                glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<void*>(size_t(s.ringOffset) + call.streamOffsets[i]));
+                else
+                {
+                    glBindBuffer(GL_ARRAY_BUFFER, s.ringOffset);
+                }
+                glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<void*>(size_t(call.streamOffsets[i])));
                 glEnableVertexAttribArray(i);
             }
             else if (stream)

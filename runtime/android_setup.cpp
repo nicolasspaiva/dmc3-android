@@ -156,10 +156,10 @@ namespace androidsetup
         // 1. permissão
         while (!CallBool("hasAllFilesAccess"))
         {
-            int answer = Ask("O DMC3 guarda os arquivos do jogo e os saves na pasta DMC3 da memória interna, que não é "
-                             "apagada se o app for desinstalado.\n\nPara isso, permita o \"acesso a todos os arquivos\" "
-                             "na tela que vai abrir e depois volte para o jogo.",
-                { "Abrir configurações", "Sair" });
+            int answer = Ask("O DMC3 guarda o jogo e os saves na pasta DMC3 da memória interna, que não é apagada se o "
+                             "app for desinstalado.\n\nPermita o acesso aos arquivos (no Android 11 ou mais novo, \"acesso "
+                             "a todos os arquivos\") e volte para o jogo.",
+                { "Permitir", "Sair" });
             if (answer != 0)
                 return false;
             CallVoid("requestAllFilesAccess");
@@ -199,12 +199,13 @@ namespace androidsetup
                 fs::remove(pe, ec);
                 continue;
             }
-            std::string message = "Arquivos do jogo não encontrados.\n\nCopie da sua cópia do Devil May Cry 3 (Devil May "
-                                  "Cry HD Collection, Xbox 360) para a pasta:\n  Memória interna/DMC3/\n\nFaltam:\n";
-            for (const std::string& m : missing)
-                message += "  " + m + "\n";
+            // curta: com o celular deitado, uma mensagem longa empurra os botões para fora da caixa
+            std::string message = "Copie os arquivos da sua Devil May Cry HD Collection (Xbox 360) para Memória "
+                                  "interna/DMC3.\n\nFaltam: ";
+            for (size_t i = 0; i < missing.size(); i++)
+                message += (i ? ", " : "") + missing[i];
 #ifndef DMC3_NO_FFMPEG
-            message += "\nOpcional, para as cutscenes: a pasta Media/wmv/ (vídeos).";
+            message += "\nOpcional: Media/wmv (cutscenes).";
 #endif
             if (Ask(message, { "Verificar de novo", "Sair" }) != 0)
                 return false;

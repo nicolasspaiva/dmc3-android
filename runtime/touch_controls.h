@@ -1,7 +1,7 @@
 // Controles na tela (toque): analógico esquerdo, A/B/X/Y, ombros e gatilhos, direcional (troca de estilo),
 // START e BACK. Os toques chegam pelo SDL (vários dedos ao mesmo tempo) e viram um Gamepad que input.cpp
 // soma ao do controle físico. Um botão discreto no topo (entre BACK e START) esconde ou mostra os controles,
-// e a escolha fica gravada; com um controle físico conectado eles somem sozinhos, e um toque os traz de volta.
+// e a escolha fica gravada; quando um controle físico é usado eles somem sozinhos, e um toque os traz de volta.
 // A engrenagem embaixo, no meio, abre o menu do port: modo de tela, controles na tela, edição do layout (arrastar
 // e redimensionar cada botão; gravado em layout.txt) e restaurar o layout padrão.
 // No PC, DMC3_TOUCH=1 liga os controles na tela (o mouse simula o toque) para testar o layout.
@@ -16,7 +16,7 @@ namespace touch
     void HandleEvent(const SDL_Event& e);
     input::Gamepad State();
     void PhysicalGamepadUsed();   // um controle físico foi usado: esconde os controles na tela
-    void GamepadConnected(bool connected);   // controle conectado esconde; desconectado mostra de novo
+    void GamepadConnected(bool connected);   // desconectado mostra de novo (conectar não esconde)
     bool Visible();
     // modo de tela escolhido no menu: 0 preencher a tela (esticar), 1 16:9 com faixas, 2 zoom (corta em cima e
     // embaixo), 3 widescreen; fica gravado. Vale também sem os controles na tela (no PC, 16:9)

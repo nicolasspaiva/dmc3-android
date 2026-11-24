@@ -10,7 +10,7 @@ natively (OpenGL ES 3, SDL3, FFmpeg). There is no emulation.
 > **You need to own the game.** The APK **contains no game files** (models, stages, sounds, videos). On first launch you
 > copy the files from your own copy of the Xbox 360 *Devil May Cry HD Collection*.
 
-Tested on a Samsung Galaxy S25 FE (60 fps). Requires Android 11 or newer, ARM64 and OpenGL ES 3.0.
+Tested on a Samsung Galaxy S25 FE (60 fps). Requires Android 10 or newer, ARM64 and OpenGL ES 3.0.
 
 > The app's own menus and messages are in Portuguese. This page gives each Portuguese label with its English meaning,
 > for example **Tela** (Screen).
@@ -37,9 +37,9 @@ scenes differ. You can switch versions at any time by installing one over the ot
 
 1. **Download and install the APK.** The first time, Android asks you to allow "install unknown apps" for your browser
    or file manager.
-2. **Open the app and allow "All files access".** The app opens the system screen. Turn the option on and go back to the
-   game. This permission is used **only** so the app can use the `DMC3` folder in internal storage (see
-   [Saves](#saves)).
+2. **Open the app and allow file access.** On Android 11 or newer the app opens the "All files access" screen: turn the
+   option on and go back to the game. On Android 10 the regular storage permission prompt appears. This permission is
+   used **only** so the app can use the `DMC3` folder in internal storage (see [Saves](#saves)).
 3. **Copy the game files** to `Internal storage/DMC3/`, from a PC (USB cable) or with the phone's file manager:
 
    ```

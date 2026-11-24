@@ -525,8 +525,11 @@ namespace touch
 
     void GamepadConnected(bool connected)
     {
+        // só conectar não esconde os controles da tela: alguns aparelhos apresentam teclado ou botões da capa como
+        // controle. Eles somem quando um botão do controle é usado (PhysicalGamepadUsed)
         std::lock_guard guard(lock);
-        autoHidden = connected;
+        if (!connected)
+            autoHidden = false;
         fingers.clear();
     }
 
