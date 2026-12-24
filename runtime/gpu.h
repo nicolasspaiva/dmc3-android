@@ -31,11 +31,12 @@ namespace gpu
 
     FrameStats& Stats();
 
-    // tempo gasto em cada parte do quadro desde o último relatório (ns), e quadros pulados (renderer, pular quadros)
+    // tempo gasto pela thread do jogo em cada parte do quadro desde o último relatório (ns) e contagens; a thread de
+    // desenho tem as dela (renderer::DrawStats)
     struct Profile
     {
-        uint64_t prep = 0, gl = 0, present = 0, skipped = 0;
-        uint64_t uploads = 0, uploadBytes = 0, draws = 0, textures = 0, submit = 0;   // envios de vértices e índices ao GL
+        uint64_t prep = 0, present = 0, skipped = 0;
+        uint64_t draws = 0, merged = 0, textures = 0;   // desenhos gravados, juntados a outro, e o tempo com texturas
     };
     extern Profile profile;
     void Present();   // fim de quadro (chamado pelo VdSwap)

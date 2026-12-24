@@ -10,6 +10,10 @@ add_library(main SHARED ${DMC3_PPC_SOURCES} ${DMC3_ROOT}/recomp/ppc/ppc_func_map
 target_include_directories(main PRIVATE ${DMC3_ROOT}/recomp/ppc ${DMC3_ROOT}/runtime ${XENONRECOMP_DIR}/thirdparty/simde)
 target_compile_options(main PRIVATE -O2 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
     -Wno-unused-function -Wno-switch)
+# só o que o Java e o SDL procuram pelo nome (JNIEXPORT, SDL_main) fica exportado: as milhares de chamadas entre as
+# funções recompiladas viram saltos diretos, sem passar pela PLT
+target_compile_options(main PRIVATE -fvisibility=hidden)
+target_link_options(main PRIVATE -Wl,-Bsymbolic)
 # DMC3_VIDEO=OFF (versão leve): sem FFmpeg; as cutscenes em vídeo são puladas
 option(DMC3_VIDEO "player de vídeo (FFmpeg) para as cutscenes" ON)
 if(DMC3_VIDEO)

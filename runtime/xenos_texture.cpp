@@ -61,7 +61,22 @@ namespace xenos
             return Swap(w, endian);
         }
 
-        uint8_t Expand(uint32_t v, int bits) { return uint8_t(bits == 8 ? v : (v * 255 + ((1 << bits) - 1) / 2) / ((1 << bits) - 1)); }
+        constexpr uint8_t Expand(uint32_t v, int bits) { return uint8_t(bits == 8 ? v : (v * 255 + ((1 << bits) - 1) / 2) / ((1 << bits) - 1)); }
+
+        // Expand de 5 e 6 bits em tabela (dois por cor em cada bloco DXT)
+        struct ExpandTables
+        {
+            uint8_t five[32], six[64];
+            constexpr ExpandTables() : five(), six()
+            {
+                for (uint32_t i = 0; i < 64; i++)
+                {
+                    five[i & 31] = Expand(i & 31, 5);
+                    six[i] = Expand(i, 6);
+                }
+            }
+        };
+        constexpr ExpandTables expand;
 
         // componentes x, y, z, w de um texel (formatos não comprimidos)
         void Texel(uint32_t format, uint32_t v, uint8_t c[4])
@@ -83,9 +98,9 @@ namespace xenos
             for (int i = 0; i < 2; i++)
             {
                 uint32_t c = i ? c1 : c0;
-                colors[i][0] = Expand(c >> 11, 5);
-                colors[i][1] = Expand((c >> 5) & 63, 6);
-                colors[i][2] = Expand(c & 31, 5);
+                colors[i][0] = expand.five[c >> 11];
+                colors[i][1] = expand.six[(c >> 5) & 63];
+                colors[i][2] = expand.five[c & 31];
                 colors[i][3] = 255;
             }
             for (int k = 0; k < 3; k++)
@@ -144,57 +159,99 @@ namespace xenos
         FormatInfo f;
         if (!Info(t.format, f))
             return false;
-        rgba.assign(size_t(t.width) * t.height, 0);
+        rgba.resize(size_t(t.width) * t.height);
         uint32_t pitch = (t.pitch + f.blockSize - 1) / f.blockSize;   // em blocos
         uint32_t blocksX = (t.width + f.blockSize - 1) / f.blockSize, blocksY = (t.height + f.blockSize - 1) / f.blockSize;
+        // o swizzle aplicado uma vez: bytes da saída que recebem w (o alfa), e os que são sempre 255
+        uint32_t alphaBytes = 0, ones = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            uint32_t sel = (t.swizzle >> (3 * i)) & 7;
+            alphaBytes |= sel == 3 ? 1u << (8 * i) : 0;
+            ones |= sel > 4 ? 255u << (8 * i) : 0;
+        }
+        if (f.blockSize == 1)
+        {
+            uint32_t table[256];   // 8 bits: o valor já convertido
+            for (uint32_t v = 0; t.format == 2 && v < 256; v++)
+            {
+                uint8_t c[4];
+                Texel(2, v, c);
+                table[v] = Pack(c, t.swizzle);
+            }
+            uint32_t shift[4], mask[4];   // 8_8_8_8: só troca os bytes de lugar
+            for (int i = 0; i < 4; i++)
+            {
+                uint32_t sel = (t.swizzle >> (3 * i)) & 7;
+                shift[i] = sel < 4 ? 8 * sel : 0;
+                mask[i] = sel < 4 ? 255 : 0;
+            }
+            for (uint32_t y = 0; y < blocksY; y++)
+            {
+                uint32_t* out = &rgba[size_t(y) * t.width];
+                for (uint32_t x = 0; x < blocksX; x++)
+                {
+                    size_t offset = t.tiled ? TiledOffset(x, y, pitch, f.log2Bytes) : (size_t(y) * pitch + x) * f.bytes;
+                    uint32_t w = Word(src, offset, t.endian);
+                    if (f.bytes == 4)
+                    {
+                        out[x] = ones | ((w >> shift[0]) & mask[0]) | (((w >> shift[1]) & mask[1]) << 8) |
+                            (((w >> shift[2]) & mask[2]) << 16) | (((w >> shift[3]) & mask[3]) << 24);
+                    }
+                    else if (f.bytes == 1)
+                    {
+                        out[x] = table[(w >> ((offset & 3) * 8)) & 0xFF];
+                    }
+                    else
+                    {
+                        uint8_t c[4];
+                        Texel(t.format, (w >> ((offset & 2) * 8)) & 0xFFFF, c);
+                        out[x] = Pack(c, t.swizzle);
+                    }
+                }
+            }
+            return true;
+        }
         for (uint32_t by = 0; by < blocksY; by++)
             for (uint32_t bx = 0; bx < blocksX; bx++)
             {
                 size_t offset = t.tiled ? TiledOffset(bx, by, pitch, f.log2Bytes) : (size_t(by) * pitch + bx) * f.bytes;
-                if (f.blockSize == 1)
-                {
-                    uint32_t w = Word(src, offset, t.endian);
-                    uint32_t v = f.bytes == 4 ? w : f.bytes == 2 ? (w >> ((offset & 2) * 8)) & 0xFFFF : (w >> ((offset & 3) * 8)) & 0xFF;
-                    uint8_t c[4];
-                    Texel(t.format, v, c);
-                    rgba[size_t(by) * t.width + bx] = Pack(c, t.swizzle);
-                    continue;
-                }
                 // DXT: a parte de cor fica nos últimos 8 bytes do bloco (DXT3/5) ou no bloco inteiro (DXT1)
                 size_t colorOffset = offset + (f.bytes == 16 ? 8 : 0);
                 uint8_t colors[4][4];
                 DxtColors(Word(src, colorOffset, t.endian), t.format != 18, colors);
                 uint32_t indices = Word(src, colorOffset + 4, t.endian);
-                uint64_t alpha = 0;
-                uint8_t alphas[8] = {};
+                uint32_t palette[4];   // as cores do bloco já com o swizzle, sem o alfa nos DXT3/5
+                for (int i = 0; i < 4; i++)
+                {
+                    if (t.format != 18)
+                        colors[i][3] = 0;
+                    palette[i] = Pack(colors[i], t.swizzle);
+                }
+                uint32_t texels[16];
+                for (uint32_t i = 0; i < 16; i++)
+                    texels[i] = palette[(indices >> (2 * i)) & 3];
                 if (t.format == 19)
-                    alpha = Word(src, offset, t.endian) | (uint64_t(Word(src, offset + 4, t.endian)) << 32);
+                {
+                    uint64_t alpha = Word(src, offset, t.endian) | (uint64_t(Word(src, offset + 4, t.endian)) << 32);
+                    for (uint32_t i = 0; i < 16; i++)
+                        texels[i] |= uint32_t((alpha >> (4 * i)) & 15) * 17 * alphaBytes;
+                }
                 else if (t.format == 20)
                 {
                     uint32_t a0 = Word(src, offset, t.endian), a1 = Word(src, offset + 4, t.endian);
-                    alphas[0] = uint8_t(a0);
-                    alphas[1] = uint8_t(a0 >> 8);
-                    alpha = (a0 >> 16) | (uint64_t(a1) << 16);   // 48 bits de índices de 3 bits
-                    for (int i = 2; i < 8; i++)
-                        alphas[i] = alphas[0] > alphas[1]
-                            ? uint8_t(((8 - i) * alphas[0] + (i - 1) * alphas[1]) / 7)
-                            : i < 6 ? uint8_t(((6 - i) * alphas[0] + (i - 1) * alphas[1]) / 5) : (i == 6 ? 0 : 255);
+                    uint32_t alphas[8] = { a0 & 255, (a0 >> 8) & 255 };
+                    uint64_t alpha = (a0 >> 16) | (uint64_t(a1) << 16);   // 48 bits de índices de 3 bits
+                    for (uint32_t i = 2; i < 8; i++)
+                        alphas[i] = alphas[0] > alphas[1] ? ((8 - i) * alphas[0] + (i - 1) * alphas[1]) / 7
+                            : i < 6 ? ((6 - i) * alphas[0] + (i - 1) * alphas[1]) / 5 : (i == 6 ? 0 : 255);
+                    for (uint32_t i = 0; i < 16; i++)
+                        texels[i] |= alphas[(alpha >> (3 * i)) & 7] * alphaBytes;
                 }
-                for (uint32_t py = 0; py < 4; py++)
-                    for (uint32_t px = 0; px < 4; px++)
-                    {
-                        uint32_t x = bx * 4 + px, y = by * 4 + py;
-                        if (x >= t.width || y >= t.height)
-                            continue;
-                        uint32_t i = py * 4 + px;
-                        uint8_t c[4];
-                        memcpy(c, colors[(indices >> (2 * i)) & 3], 4);
-                        if (t.format == 19)
-                            c[3] = uint8_t(((alpha >> (4 * i)) & 15) * 17);
-                        else if (t.format == 20)
-                            c[3] = alphas[(alpha >> (3 * i)) & 7];
-                        rgba[size_t(y) * t.width + x] = Pack(c, t.swizzle);
-                    }
+                uint32_t x = bx * 4, y = by * 4;
+                uint32_t columns = x + 4 <= t.width ? 4 : t.width - x, lines = y + 4 <= t.height ? 4 : t.height - y;
+                for (uint32_t py = 0; py < lines; py++)
+                    memcpy(&rgba[size_t(y + py) * t.width + x], &texels[py * 4], columns * 4);
             }
         return true;
     }

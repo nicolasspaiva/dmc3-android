@@ -2,7 +2,8 @@
 # teste vazia (o save do usuário não é tocado), puxa o log e mostra o relatório de 2 em 2 s. Limpa o env.txt no fim.
 # Uso: scripts\dev\phone_profile.ps1 [-Apk <apk>] [-Seconds 80] [-Serial <adb>] [-Tag nome] [-Extra 'VAR=valor;VAR2=valor']
 param([string]$Apk = '', [int]$Seconds = 80, [string]$Serial = '', [string]$Tag = 'perfil', [string]$Extra = '')
-$adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
+$adb = "$sdk\platform-tools\adb.exe"
 $s = @(); if ($Serial) { $s = @('-s', $Serial) }
 $d = '/sdcard/DMC3'
 $out = Join-Path $env:TEMP "dmc3_log_$Tag.txt"
@@ -25,4 +26,4 @@ try {
 }
 & $adb @s pull "$d/dmc3_log.txt" $out | Out-Null
 Get-Content $out -Encoding UTF8 | Select-String '\[gpu\] quadro|evento' | ForEach-Object {
-    $_.Line -replace '^\[gpu\] quadro (\d+): \d+ draws \((\d+) indexados, (\d+) UP\).*?; ([\d.]+) quadros/s; por quadro: ', '$1 i$2 up$3 $4fps ' }
+    $_.Line -replace '^\[gpu\] quadro (\d+): \d+ draws \((\d+) indexados, (\d+) UP\).*?; ([\d.]+) quadros/s, (\d+) pulados; por quadro: ', '$1 i$2 up$3 $4fps pulados=$5 ' }

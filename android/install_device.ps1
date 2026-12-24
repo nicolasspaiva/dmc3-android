@@ -11,7 +11,8 @@ param([string]$Serial = '', [string]$Apk = '', [switch]$SemVideos, [switch]$SemS
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
+$adb = "$sdk\platform-tools\adb.exe"
 if (-not $Apk) { $Apk = "$root\android\app\build\outputs\apk\completo\debug\app-completo-debug.apk" }
 $a = @(); if ($Serial) { $a = @('-s', $Serial) }
 $dst = '/sdcard/DMC3'

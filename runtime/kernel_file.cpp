@@ -5,6 +5,7 @@
 #include "gpu.h"
 #include "platform.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -78,6 +79,21 @@ namespace
         if (*mask == '*')
             return Matches(mask + 1, name) || (*name && Matches(mask, name + 1));
         return *name && (*mask == '?' || tolower(uint8_t(*mask)) == tolower(uint8_t(*name))) && Matches(mask + 1, name + 1);
+    }
+
+    // Os vídeos do disco. Sem o arquivo, o jogo não cria o objeto do vídeo, e as cenas que esperam por ele leem um ponteiro
+    // nulo (sub_8242BC60, na abertura da Missão 1). Por isso os que faltam aparecem na pasta mesmo assim: o jogo os abre
+    // e video.cpp os pula. Só os do disco, para ele não encontrar vídeos que nunca existiram.
+    const char* const DiscVideos[] = { "dmc3_jump", "GameOver", "GameOverF", "GameOverG", "GameOverI", "GameOverS", "GuroE",
+        "GuroJ", "GuroK", "GuroP", "LoopDemo", "m01_s00", "m01_v01", "m02_c00", "m06_s00", "m07_c00", "m08_s00", "m09_s00",
+        "m13_c00", "m14_c00", "m14_s00", "m19_c00", "m99_s00", "new_loop", "Omake0", "Omake1", "Omake2", "Omake3", "Title" };
+
+    // caminho do host da pasta de vídeos do disco ("<raiz>/Media/wmv", com ou sem '/' no fim)
+    bool IsVideoFolder(std::string host)
+    {
+        while (!host.empty() && host.back() == '/')
+            host.pop_back();
+        return Matches("*/Media/wmv", host.c_str());
     }
 
     std::map<uint32_t, GuestFile> files;
@@ -156,7 +172,7 @@ namespace
 
         GuestFile f;
         f.path = host;
-        if (exists && fs::is_directory(status))
+        if ((exists && fs::is_directory(status)) || (!exists && IsVideoFolder(host)))
         {
             f.directory = true;
         }
@@ -412,9 +428,23 @@ KERNEL_IMPL(NtQueryDirectoryFile)
             e.time = FileTime(d.path());
             f.entries.push_back(e);
         }
+        size_t found = f.entries.size();
+        if (IsVideoFolder(f.path))
+            for (const char* video : DiscVideos)
+            {
+                DirectoryEntry e;
+                e.name = std::string(video) + ".wmv";
+                e.size = 1;
+                auto same = [&](const DirectoryEntry& other) { return strcasecmp(other.name.c_str(), e.name.c_str()) == 0; };
+                if (Matches(mask.c_str(), e.name.c_str()) && std::none_of(f.entries.begin(), f.entries.begin() + found, same))
+                    f.entries.push_back(e);
+            }
         f.nextEntry = 0;
         f.enumerated = true;
-        fprintf(stderr, "[file] NtQueryDirectoryFile %s/%s: %zu entradas\n", f.path.c_str(), mask.c_str(), f.entries.size());
+        fprintf(stderr, "[file] NtQueryDirectoryFile %s/%s: %zu entradas", f.path.c_str(), mask.c_str(), f.entries.size());
+        if (f.entries.size() > found)
+            fprintf(stderr, " (%zu de vídeos que não estão na pasta)", f.entries.size() - found);
+        fprintf(stderr, "\n");
     }
     if (f.nextEntry >= f.entries.size())
     {

@@ -1,5 +1,6 @@
 #include "gpu.h"
 #include "renderer.h"
+#include "render_queue.h"
 #include "xenos_shader.h"
 
 #define NOMINMAX
@@ -40,8 +41,8 @@ namespace gpu
         uint64_t lastPresentNs = 0;
     }
 
-    // tempo por quadro (vai no relatório de 2 em 2 s): preparação dos desenhos (leitura de vértices, constantes e
-    // estado do console), chamadas ao GL e apresentação; o resto é o código do jogo
+    // tempo por quadro (vai no relatório de 2 em 2 s): preparação dos desenhos (cópia de vértices, constantes, texturas e
+    // estado do console) e espera pela vez do quadro; o resto é o código do jogo
     Profile profile;
 
     void BlockedTime(int kind, uint64_t ns)
@@ -71,13 +72,19 @@ namespace gpu
             uint64_t frames = stats.frame - framesAtReport;
             auto ms = [&](uint64_t ns) { return frames ? double(ns) / 1e6 / double(frames) : 0.0; };
             double total = frames ? seconds * 1000.0 / double(frames) : 0;
-            double prep = ms(profile.prep), gl = ms(profile.gl), present = ms(profile.present);
-            fprintf(stderr, "[gpu] quadro %llu: %u draws (%u indexados, %u UP), %u clears, %u esperas de GPU; %.1f quadros/s; "
-                "por quadro: jogo %.1f ms, preparação %.1f ms, GL %.1f ms, apresentação %.1f ms, %llu pulados, %.0f envios (%.0f KB) em %.0f desenhos; GL: texturas %.2f ms, envio %.2f ms\n",
+            double prep = ms(profile.prep), present = ms(profile.present);
+            // a thread de desenho trabalha ao mesmo tempo que a do jogo; os tempos dela são por quadro desenhado
+            renderer::DrawStats d = renderer::TakeDrawStats();
+            double drawn = d.frames ? double(d.frames) : 1;
+            uint64_t recorded = frames > profile.skipped ? frames - profile.skipped : 1;
+            fprintf(stderr, "[gpu] quadro %llu: %u draws (%u indexados, %u UP), %u clears, %u esperas de GPU; %.1f quadros/s, %llu pulados; "
+                "por quadro: jogo %.1f ms, preparação %.1f ms (texturas %.2f ms), espera %.1f ms; por quadro desenhado: GL %.1f ms, "
+                "troca %.1f ms, %.0f desenhos (%.0f juntados), %.0f passadas, %.0f cópias (%.0f evitadas), envio de %.0f KB, alvos ~%.0f MB\n",
                 (unsigned long long)stats.frame, stats.draws, stats.indexedDraws, stats.drawsUP, stats.clears, stats.gpuWaits, fps,
-                std::max(0.0, total - prep - gl - present), prep, gl, present, (unsigned long long)profile.skipped,
-                frames ? double(profile.uploads) / frames : 0.0, frames ? double(profile.uploadBytes) / 1024 / frames : 0.0,
-                frames ? double(profile.draws) / frames : 0.0, ms(profile.textures), ms(profile.submit));
+                (unsigned long long)profile.skipped, std::max(0.0, total - prep - present), prep, ms(profile.textures), present,
+                double(d.draw) / 1e6 / drawn, double(d.swap) / 1e6 / drawn, double(profile.draws - profile.merged) / double(recorded),
+                double(profile.merged) / double(recorded), double(d.passes) / drawn, double(d.copies) / drawn,
+                double(d.copiesAvoided) / drawn, double(d.uploadBytes) / 1024 / drawn, double(d.traffic) / 1048576 / drawn);
             profile = {};
             lastReport = now;
             framesAtReport = stats.frame;
@@ -230,6 +237,33 @@ namespace
         }
     }
 
+    // Achar o shader de um desenho lia, corrigia e somava o microcódigo inteiro a cada vez. Agora o resultado fica
+    // guardado por objeto do jogo (e, no de vértice, pela declaração e pelos strides) com uma cópia do que foi lido, e nas
+    // outras vezes só compara: um objeto reaproveitado com outro programa continua sendo percebido.
+    struct ShaderEntry
+    {
+        uint32_t ucode = 0, size = 0;                      // microcódigo com as constantes literais
+        std::vector<uint8_t> code, declaration;            // cópias, na ordem de bytes do console
+        const CachedShader* shader = nullptr;
+    };
+    struct ShaderEntryKey
+    {
+        uint32_t object, declaration;
+        uint64_t strides[2];
+        bool operator==(const ShaderEntryKey&) const = default;
+    };
+    struct ShaderEntryHash
+    {
+        size_t operator()(const ShaderEntryKey& k) const
+        {
+            uint64_t h = (uint64_t(k.object) << 32 | k.declaration) * 0x9E3779B97F4A7C15ull;
+            h = (h ^ (h >> 32) ^ k.strides[0]) * 0x9E3779B97F4A7C15ull;
+            h = (h ^ (h >> 32) ^ k.strides[1]) * 0x9E3779B97F4A7C15ull;
+            return size_t(h ^ (h >> 32));
+        }
+    };
+    std::unordered_map<ShaderEntryKey, ShaderEntry, ShaderEntryHash> shaderEntries;
+
     const CachedShader* GetShader(uint32_t object, bool pixel, uint32_t device)
     {
         if (!object)
@@ -238,7 +272,7 @@ namespace
         uint32_t ucode = kernel::Load32(object + (pixel ? 0x18 : 0x20));
         uint32_t section = header + kernel::Load32(header + 0x18);
         uint32_t offset = kernel::Load32(section), size = kernel::Load32(section + 4);
-        if (!ucode || size == 0 || size > 0x10000)
+        if (!ucode || size == 0 || size > 0x10000 || offset > 0x10000)
         {
             static int warned = 0;
             if (warned++ < 8)
@@ -246,6 +280,26 @@ namespace
                     pixel ? "pixel" : "vértice", object, ucode, offset, size);
             return nullptr;
         }
+        ShaderEntryKey entryKey{ object, 0, { 0, 0 } };
+        uint32_t declarationSize = 0;
+        if (!pixel)
+        {
+            entryKey.declaration = kernel::Load32(device + 0x2FD0);
+            memcpy(entryKey.strides, kernel::Guest<uint8_t>(device + 0x3268), 16);
+            if (entryKey.declaration)
+                declarationSize = 0x34 + 12 * std::min(kernel::Load32(entryKey.declaration + 0x18), 16u);
+        }
+        ShaderEntry& entry = shaderEntries[entryKey];
+        const uint8_t* code = kernel::Guest<uint8_t>(ucode);
+        const uint8_t* declaration = kernel::Guest<uint8_t>(entryKey.declaration);
+        if (entry.ucode == ucode && entry.size == offset + size && memcmp(entry.code.data(), code, entry.size) == 0 &&
+            entry.declaration.size() == declarationSize && memcmp(entry.declaration.data(), declaration, declarationSize) == 0)
+            return entry.shader;
+        entry.ucode = ucode;
+        entry.size = offset + size;
+        entry.code.assign(code, code + entry.size);
+        entry.declaration.assign(declaration, declaration + declarationSize);
+
         std::vector<uint32_t> words(size / 4);
         uint64_t hash = pixel ? 0x9E3779B97F4A7C15ull : 1469598103934665603ull;
         for (size_t i = 0; i < words.size(); i++)
@@ -254,285 +308,41 @@ namespace
             BindVertexFetches(device, section, words);
         for (uint32_t w : words)
             hash = (hash ^ w) * 1099511628211ull;
+        uint64_t programHash = hash;   // identifica o programa do GL; as literais são só valores de constantes
+        std::vector<float> literals;
+        for (uint32_t i = 0; i < offset / 4 && i < 1024; i++)
+        {
+            uint32_t w = kernel::Load32(ucode + 4 * i);
+            hash = (hash ^ w) * 1099511628211ull;
+            literals.push_back(LoadF32(ucode + 4 * i));
+        }
         CachedShader& c = shaders[hash];
         if (c.key == 0)
         {
-            c.key = hash;
+            c.key = programHash;
             c.shader = xenos::Translate(words.data(), uint32_t(words.size()), pixel);
-            for (uint32_t i = 0; i < offset / 4 && i < 1024; i++)
-                c.literals.push_back(LoadF32(ucode + 4 * i));
+            c.literals = std::move(literals);
             fprintf(stderr, "[gpu] shader de %s %08X %016llX (%zu palavras) -> %s%s\n", pixel ? "pixel" : "vértice", object,
-                (unsigned long long)hash, words.size(), c.shader.ok ? "GLSL" : "ERRO: ", c.shader.error.c_str());
+                (unsigned long long)programHash, words.size(), c.shader.ok ? "GLSL" : "ERRO: ", c.shader.error.c_str());
             if (getenv("DMC3_LOG_SHADERS"))
                 fprintf(stderr, "%s\n", c.shader.body.c_str());
         }
-        return c.shader.ok ? &c : nullptr;
+        entry.shader = c.shader.ok ? &c : nullptr;
+        return entry.shader;
     }
 
-    // ---- vértices: cada vfetch vira um vec4 por vértice, convertido aqui ----
-    float Half(uint16_t h)
+    // de onde vem cada atributo do shader de vértice; upData != 0 substitui o stream 0 (DrawVerticesUP: os vértices vêm da
+    // memória da CPU, big-endian = troca 8in32, e não do fetch constant)
+    void ReadStreams(uint32_t device, const xenos::Shader& vs, uint32_t upData, renderer::DrawCall& call)
     {
-        uint32_t sign = (h >> 15) & 1, exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
-        float v = exponent == 0 ? std::ldexp(float(mantissa), -24) : std::ldexp(float(mantissa | 0x400), int(exponent) - 25);
-        return sign ? -v : v;
-    }
-
-    float Component(uint32_t raw, int bits, const xenos::VertexFetch& f)
-    {
-        float v;
-        if (f.isSigned)
-        {
-            int32_t s = int32_t(raw << (32 - bits)) >> (32 - bits);
-            v = f.isInteger ? float(s) : std::max(float(s) / float((1u << (bits - 1)) - 1), -1.0f);
-        }
-        else
-        {
-            v = f.isInteger ? float(raw) : float(raw) / float((1ull << bits) - 1);
-        }
-        return f.expAdjust ? std::ldexp(v, f.expAdjust) : v;
-    }
-
-    // palavra como a GPU a vê: leitura little-endian e a troca de bytes do fetch constant
-    // (0 nenhuma, 1 bytes dentro de cada 16 bits, 2 bytes da palavra, 3 metades de 16 bits)
-    uint32_t GpuWord(uint32_t address, uint32_t endian)
-    {
-        uint32_t w = *kernel::Guest<uint32_t>(address);
-        switch (endian)
-        {
-        case 1: return ((w & 0x00FF00FF) << 8) | ((w >> 8) & 0x00FF00FF);
-        case 2: return __builtin_bswap32(w);
-        case 3: return (w << 16) | (w >> 16);
-        default: return w;
-        }
-    }
-
-    bool FetchVertex(const xenos::VertexFetch& f, uint32_t address, uint32_t endian, bool fromCpu, float* out)
-    {
-        auto Load32 = [endian](uint32_t a) { return GpuWord(a, endian); };
-        auto LoadF32 = [endian](uint32_t a) { uint32_t b = GpuWord(a, endian); float v; memcpy(&v, &b, 4); return v; };
-        out[0] = out[1] = out[2] = 0;
-        out[3] = 1;
-        switch (f.format)
-        {
-        case 6:   // 8_8_8_8: x nos bits baixos da palavra
-        {
-            uint32_t w = Load32(address);
-            for (int c = 0; c < 4; c++)
-                out[c] = Component((w >> (8 * c)) & 0xFF, 8, f);
-            return true;
-        }
-        case 7:   // 2_10_10_10
-        {
-            uint32_t w = Load32(address);
-            out[0] = Component(w & 0x3FF, 10, f);
-            out[1] = Component((w >> 10) & 0x3FF, 10, f);
-            out[2] = Component((w >> 20) & 0x3FF, 10, f);
-            out[3] = Component(w >> 30, 2, f);
-            return true;
-        }
-        case 25: case 26:   // 16_16, 16_16_16_16
-        case 31: case 32:   // as mesmas em half float
-        {
-            int n = (f.format == 25 || f.format == 31) ? 2 : 4;
-            // o primeiro componente é o primeiro na memória: depois da troca 8in16 ele fica na metade baixa da palavra;
-            // depois da 8in32 ou da 16in32, na metade alta (conferido na tela de título, que transpõe se for o contrário)
-            // a GPU tira x da metade baixa da palavra já trocada (regra do Xenia); os vfetch completados pela declaração
-            // do D3D trocam os pares no swizzle (BindVertexFetches)
-            bool firstHigh = false;
-            static const bool logDecl = getenv("DMC3_LOG_DECL") != nullptr;
-            if (logDecl)
-            {
-                static std::unordered_map<uint32_t, bool> logged;
-                uint32_t key = f.format | (endian << 8) | (uint32_t(fromCpu) << 10) | (uint32_t(f.isInteger) << 11) | (f.slot << 12) |
-                    (f.stride << 20) | (f.offset << 26);
-                if (!logged[key])
-                {
-                    logged[key] = true;
-                    fprintf(stderr, "[gpu] vértice 16 bits: formato %u endian %u %s%s slot %u stride %u offset %u, endereço %08X: %08X %08X\n",
-                        f.format, endian, fromCpu ? "UP" : "buffer", f.isInteger ? " inteiro" : "", f.slot, f.stride, f.offset, address,
-                        kernel::Load32(address), kernel::Load32(address + 4));
-                }
-            }
-            for (int c = 0; c < n; c++)
-            {
-                uint32_t w = Load32(address + 4 * (c / 2));
-                uint32_t h = (w >> (16 * ((c & 1) ^ uint32_t(firstHigh)))) & 0xFFFF;
-                out[c] = f.format >= 31 ? Half(uint16_t(h)) : Component(h, 16, f);
-            }
-            return true;
-        }
-        case 33: case 34: case 35:   // 32, 32_32, 32_32_32_32 inteiros
-            for (int c = 0; c < f.format - 32; c++)
-                out[c] = Component(Load32(address + 4 * c), 32, f);
-            return true;
-        case 36: case 37: case 38: case 57:   // floats
-        {
-            int n = f.format == 36 ? 1 : f.format == 37 ? 2 : f.format == 38 ? 4 : 3;
-            for (int c = 0; c < n; c++)
-                out[c] = LoadF32(address + 4 * c);
-            return true;
-        }
-        default:
-            return false;
-        }
-    }
-
-    // ---- cache de vértices ----
-    // Converter cada vértice para vec4 na CPU e reenviar ao GL a cada desenho era a parte mais cara do quadro. Os
-    // vértices convertidos ficam guardados por fluxo (endereço, formato, faixa de vértices) junto com um hash dos bytes
-    // de origem, conferido uma vez por quadro: só reconverte se o jogo reescreveu a memória.
-    uint64_t HashBytes(uint32_t address, size_t bytes)
-    {
-        const uint8_t* p = kernel::Guest<uint8_t>(address);
-        uint64_t h = 1469598103934665603ull ^ bytes;
-        size_t i = 0;
-        for (; i + 8 <= bytes; i += 8)
-        {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
-            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
-        }
-        for (; i < bytes; i++)
-            h = (h ^ p[i]) * 0x100000001B3ull;
-        return h ^ (h >> 29);
-    }
-
-    struct StreamKey
-    {
-        uint32_t base, first, count, endian;
-        uint32_t slot, offset, stride, format;
-        int32_t expAdjust;
-        bool isSigned, isInteger;
-        bool operator==(const StreamKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
-    };
-    struct StreamKeyHash
-    {
-        size_t operator()(const StreamKey& k) const
-        {
-            uint64_t h = 1469598103934665603ull;
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
-            for (size_t i = 0; i < sizeof(k); i++)
-                h = (h ^ p[i]) * 0x100000001B3ull;
-            return size_t(h);
-        }
-    };
-    struct CachedStream
-    {
-        renderer::VertexStream stream;
-        uint64_t hash = 0;
-        uint64_t checkedFrame = ~0ull;
-        bool valid = false;
-    };
-    std::unordered_map<StreamKey, CachedStream, StreamKeyHash> vertexCache;
-    // hash de cada faixa de memória no quadro atual (vários atributos intercalados leem a mesma faixa)
-    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> regionHashes;   // chave -> (quadro, hash)
-
-    uint64_t RegionHash(uint32_t address, size_t bytes)
-    {
-        uint64_t key = (uint64_t(address) << 32) ^ bytes;
-        auto& entry = regionHashes[key];
-        if (entry.first != gpu::Stats().frame + 1)
-            entry = { gpu::Stats().frame + 1, HashBytes(address, bytes) };
-        return entry.second;
-    }
-
-    // tira da cache o que não é usado há 10 s (e o hash das faixas, a cada quadro novo)
-    void TrimVertexCache()
-    {
-        static uint64_t lastTrim = 0;
-        uint64_t frame = gpu::Stats().frame;
-        if (frame < lastTrim + 60)
-            return;
-        lastTrim = frame;
-        for (auto it = vertexCache.begin(); it != vertexCache.end();)
-            if (it->second.checkedFrame + 60 < frame)
-            {
-                renderer::Forget(it->second.stream);
-                it = vertexCache.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-        regionHashes.clear();
-    }
-
-    bool ConvertStream(const xenos::VertexFetch& f, uint32_t base, uint32_t endian, bool fromCpu, uint32_t first,
-        uint32_t count, std::vector<float>& out)
-    {
-        out.resize(size_t(count) * 4);
-        for (uint32_t v = 0; v < count; v++)
-        {
-            uint32_t address = base + ((first + v) * f.stride + f.offset) * 4;
-            if (!FetchVertex(f, address, endian, fromCpu, &out[size_t(v) * 4]))
-            {
-                static int warned = 0;
-                if (warned++ < 8)
-                    fprintf(stderr, "[gpu] formato de vértice %u ainda não suportado\n", f.format);
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // atributos dos vértices first..first+count-1, um fluxo por vfetch do shader; upData != 0 substitui o stream 0
-    // (DrawVerticesUP, que muda a cada desenho e não entra na cache)
-    bool FetchVertices(uint32_t device, const xenos::Shader& vs, uint32_t first, uint32_t count, uint32_t upData,
-        renderer::DrawCall& call)
-    {
-        // DrawVerticesUP: todos os atributos num fluxo só (um envio ao GL por desenho), um atrás do outro
-        static renderer::VertexStream upStream = [] { renderer::VertexStream s; s.transient = true; return s; }();
-        static std::vector<float> scratch;
-        bool hasUp = false;
-        TrimVertexCache();
         for (size_t i = 0; i < vs.fetches.size() && i < 16; i++)
         {
-            const xenos::VertexFetch& f = vs.fetches[i];
-            uint32_t fetch = device + FetchConstants + f.slot * 8;
-            bool fromCpu = upData && f.slot == 95;
-            uint32_t base = fromCpu ? upData : PhysicalToGuest(kernel::Load32(fetch) & 0xFFFFFFFC);
-            // DrawVerticesUP: os vértices vêm da memória da CPU (big-endian = troca 8in32), não do fetch constant
-            uint32_t endian = fromCpu ? 2 : kernel::Load32(fetch + 4) & 3;
-            if (fromCpu)
-            {
-                if (!hasUp)
-                    upStream.data.clear();
-                hasUp = true;
-                if (!ConvertStream(f, base, endian, true, first, count, scratch))
-                    return false;
-                call.streamOffsets[i] = uint32_t(upStream.data.size() * sizeof(float));
-                upStream.data.insert(upStream.data.end(), scratch.begin(), scratch.end());
-                call.streams[i] = &upStream;
-                continue;
-            }
-            StreamKey key{ base, first, count, endian, f.slot, f.offset, f.stride, f.format, f.expAdjust, f.isSigned, f.isInteger };
-            CachedStream& c = vertexCache[key];
-            uint64_t frame = gpu::Stats().frame;
-            if (!c.valid || c.checkedFrame != frame)
-            {
-                uint64_t hash = RegionHash(base + first * f.stride * 4, size_t(count) * f.stride * 4);
-                c.checkedFrame = frame;
-                if (!c.valid || hash != c.hash)
-                {
-                    if (!ConvertStream(f, base, endian, false, first, count, c.stream.data))
-                        return false;
-                    c.hash = hash;
-                    c.valid = true;
-                    c.stream.version++;
-                    // novo ou reescrito: vai pelo buffer circular (muitos são de um quadro só, como partículas)
-                    c.stream.transient = true;
-                }
-                else
-                {
-                    // igual ao de um quadro anterior: vale a pena ter buffer próprio no GL
-                    c.stream.transient = false;
-                }
-            }
-            call.streams[i] = &c.stream;
+            uint32_t slot = vs.fetches[i].slot, fetch = device + FetchConstants + slot * 8;
+            if (upData && slot == 95)
+                call.streams[i] = { upData, 2, true };
+            else
+                call.streams[i] = { PhysicalToGuest(kernel::Load32(fetch) & 0xFFFFFFFC), kernel::Load32(fetch + 4) & 3, false };
         }
-        if (hasUp)
-            upStream.version++;
-        return true;
     }
 
     // ---- estado ----
@@ -572,7 +382,8 @@ namespace
             }
             // diagnóstico: o objeto de cada superfície, uma vez (o formato da cor fica no RB_COLOR_INFO)
             static std::unordered_map<uint32_t, bool> seen;
-            if (!seen[t.color])
+            static uint32_t last = 0;
+            if (last != t.color && !seen[last = t.color])
             {
                 seen[t.color] = true;
                 DumpWords("superfície", t.color, 16);
@@ -581,7 +392,7 @@ namespace
         return t;
     }
 
-    renderer::RenderState ReadState(uint32_t device, const renderer::Target& target)
+    renderer::RenderState ReadState(uint32_t device)
     {
         renderer::RenderState s;
         // blend pelo registrador que a GPU usa (RB_BLENDCONTROL), não pelo estado do D3D em +0x2FF8/+0x2FFC, que pode
@@ -644,7 +455,6 @@ namespace
             if (warned++ < 4)
                 fprintf(stderr, "[gpu] desenho com viewport desligado (VTE %08X) ainda não suportado direito\n", vte);
         }
-        (void)target;
         return s;
     }
 
@@ -671,27 +481,33 @@ namespace
         return t;
     }
 
-    std::vector<float> vsConstants(1024), psConstants(1024);
-
-    // só as constantes que os shaders leem (todas, se o shader indexa pelo a0)
-    void ReadConstants(uint32_t device, const xenos::Shader& vs, const xenos::Shader& ps)
+    // só as constantes que o shader lê, em sequência (Shader::ranges); as literais (últimos vec4 do banco) vêm do microcódigo
+    float* ReadConstants(uint32_t base, const CachedShader& s, float* out)
     {
-        auto read = [&](const xenos::Shader& s, uint32_t base, std::vector<float>& out) {
-            for (uint32_t c = 0; c < 256; c++)
-                if (s.relativeConstants || (s.constantMask[c / 32] >> (c % 32) & 1))
-                    for (uint32_t k = 0; k < 4; k++)
-                        out[c * 4 + k] = LoadF32(base + 16 * c + 4 * k);
-        };
-        read(vs, device + VertexConstants, vsConstants);
-        read(ps, device + PixelConstants, psConstants);
+        uint32_t firstLiteral = 256 - uint32_t(s.literals.size() / 4);
+        for (const xenos::Shader::Range& r : s.shader.ranges)
+        {
+            const uint8_t* __restrict from = kernel::Guest<uint8_t>(base + 16 * r.start);
+            float* __restrict to = out;
+            const uint32_t words = r.count * 4;   // fora do laço, para o compilador poder vetorizá-lo
+            for (uint32_t i = 0; i < words; i++)
+            {
+                uint32_t w;
+                memcpy(&w, from + 4 * size_t(i), 4);
+                w = __builtin_bswap32(w);
+                memcpy(to + i, &w, 4);
+            }
+            for (uint32_t c = std::max(r.start, firstLiteral); c < r.start + r.count; c++)
+                memcpy(out + (c - r.start) * 4, &s.literals[(c - firstLiteral) * 4], 16);
+            out += r.count * 4;
+        }
+        return out;
     }
 
     // desenho nativo: lê shaders, vértices, constantes e estado do device depois que o D3D original gravou tudo
-    void NativeDraw(uint32_t device, uint32_t prim, uint32_t first, uint32_t vertexCount, const renderer::IndexStream* indices,
+    void NativeDraw(uint32_t device, uint32_t prim, uint32_t first, uint32_t vertexCount, const renderer::IndexSource& indices,
         uint32_t upData)
     {
-        if (renderer::SkippingFrame())
-            return;
         uint64_t prepStart = platform::NowNs();
         const CachedShader* vs = GetShader(kernel::Load32(device + VertexShader), false, device);
         uint32_t psObject = kernel::Load32(device + PixelShader);
@@ -715,15 +531,13 @@ namespace
         call.vsKey = vs->key;
         call.psKey = ps->key;
         call.primitive = prim;
+        call.first = first;
         call.vertexCount = vertexCount;
         call.indices = indices;
-        if (!FetchVertices(device, vs->shader, first, vertexCount, upData, call))
-            return;
-        ReadConstants(device, vs->shader, ps->shader);
-        std::copy(vs->literals.begin(), vs->literals.end(), vsConstants.end() - vs->literals.size());
-        std::copy(ps->literals.begin(), ps->literals.end(), psConstants.end() - ps->literals.size());
-        call.vsConstants = vsConstants.data();
-        call.psConstants = psConstants.data();
+        ReadStreams(device, vs->shader, upData, call);
+        static float constants[2 * 256 * 4];
+        ReadConstants(device + PixelConstants, *ps, ReadConstants(device + VertexConstants, *vs, constants));
+        call.constants = constants;
         for (int i = 0; i < 8; i++)
             call.bools[i] = kernel::Load32(device + BoolConstants + 4 * i);
         for (uint32_t i = 0; i < 32; i++)
@@ -747,13 +561,12 @@ namespace
                     }
                 }
         call.target = ReadTarget(device);
-        call.state = ReadState(device, call.target);
+        call.state = ReadState(device);
         if (!psObject)
             call.state.colorMask = 0;
-        uint64_t glStart = platform::NowNs();
-        gpu::profile.prep += glStart - prepStart;
         renderer::Draw(call);
-        gpu::profile.gl += platform::NowNs() - glStart;
+        gpu::profile.draws++;
+        gpu::profile.prep += platform::NowNs() - prepStart;
     }
 
     // ---- captura de um quadro (DMC3_CAPTURE=<quadro>, DMC3_CAPTURE_DIR para os shaders) ----
@@ -829,7 +642,8 @@ GUEST_OVERRIDE(82479038)
     GUEST_ORIGINAL(82479038)(ctx, base);
     if (Capturing())
         CaptureDraw("DrawVertices", device, prim, start, count, 0);
-    NativeDraw(device, prim, start, count, nullptr, 0);
+    if (!renderer::SkippingFrame())
+        NativeDraw(device, prim, start, count, {}, 0);
 }
 
 // D3DDevice_DrawIndexedVertices(device, PrimitiveType, BaseVertexIndex, StartIndex, IndexCount)
@@ -843,74 +657,14 @@ GUEST_OVERRIDE(82479450)
 
     // índices: objeto +0 bit 31 = 32 bits, +0x18 endereço; big-endian. 0xFFFF/0xFFFFFFFF reiniciam a tira
     uint32_t ib = kernel::Load32(device + IndexBuffer);
-    if (!ib || count == 0)
+    if (!ib || count == 0 || renderer::SkippingFrame())
         return;
-    bool wide = kernel::Load32(ib) >> 31;
-    uint32_t address = kernel::Load32(ib + 0x18);
-    // índices convertidos ficam em cache como os vértices (mesma faixa do buffer, mesmos bytes = mesmos índices)
-    struct CachedIndices
-    {
-        renderer::IndexStream stream;
-        uint64_t hash = 0, checkedFrame = ~0ull;
-        uint32_t lo = 0, hi = 0;
-        bool valid = false;
-    };
-    static std::unordered_map<uint64_t, CachedIndices> indexCache;
-    static uint64_t lastTrim = 0;
-    uint64_t frame = gpu::Stats().frame;
-    if (frame >= lastTrim + 60)
-    {
-        lastTrim = frame;
-        for (auto it = indexCache.begin(); it != indexCache.end();)
-            if (it->second.checkedFrame + 60 < frame)
-            {
-                renderer::Forget(it->second.stream);
-                it = indexCache.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-    }
-    uint32_t first = address + (wide ? 4 : 2) * start;
-    uint64_t key = (uint64_t(first) << 32) ^ (uint64_t(count) << 1) ^ (uint64_t(baseVertex) * 0x9E3779B97F4A7C15ull) ^ wide;
-    CachedIndices& c = indexCache[key];
-    if (!c.valid || c.checkedFrame != frame)
-    {
-        uint64_t hash = HashBytes(first, size_t(count) * (wide ? 4 : 2));
-        c.checkedFrame = frame;
-        if (!c.valid || hash != c.hash)
-        {
-            std::vector<uint32_t>& indices = c.stream.data;
-            indices.resize(count);
-            uint32_t lo = ~0u, hi = 0;
-            for (uint32_t i = 0; i < count; i++)
-            {
-                uint32_t index = wide ? kernel::Load32(address + 4 * (start + i))
-                                      : __builtin_bswap16(*kernel::Guest<uint16_t>(address + 2 * (start + i)));
-                if (index == (wide ? 0xFFFFFFFFu : 0xFFFFu))
-                {
-                    indices[i] = ~0u;
-                    continue;
-                }
-                index += baseVertex;
-                indices[i] = index;
-                lo = std::min(lo, index);
-                hi = std::max(hi, index);
-            }
-            for (uint32_t& index : indices)
-                if (index != ~0u)
-                    index -= lo;
-            c.lo = lo;
-            c.hi = hi;
-            c.hash = hash;
-            c.valid = true;
-            c.stream.version++;
-        }
-    }
-    if (c.lo > c.hi || c.hi - c.lo > 0x40000)
-        return;
-    NativeDraw(device, prim, c.lo, c.hi - c.lo + 1, &c.stream, 0);
+    renderer::IndexSource indices;
+    indices.wide = kernel::Load32(ib) >> 31;
+    indices.address = kernel::Load32(ib + 0x18) + (indices.wide ? 4 : 2) * start;
+    indices.count = count;
+    indices.baseVertex = baseVertex;
+    NativeDraw(device, prim, 0, 0, indices, 0);
 }
 
 // D3DDevice_DrawVerticesUP(device, PrimitiveType, VertexCount, const void* data, Stride)
@@ -921,7 +675,8 @@ GUEST_OVERRIDE(82478FF0)
     GUEST_ORIGINAL(82478FF0)(ctx, base);
     if (Capturing())
         CaptureDraw("DrawVerticesUP", device, prim, count, data, 0);
-    NativeDraw(device, prim, 0, count, nullptr, data);
+    if (!renderer::SkippingFrame())
+        NativeDraw(device, prim, 0, count, {}, data);
 }
 
 // D3DDevice_ClearF(device, Flags, const D3DRECT* Rect, const D3DVECTOR4* Color, float Z (f1), Stencil (r8))
@@ -942,9 +697,7 @@ GUEST_OVERRIDE(82471D90)
             color[i] = LoadF32(ctx.r6.u32 + 4 * i);
     if (Capturing())
         fprintf(stderr, "[capture]   cor do Clear: %g %g %g %g\n", color[0], color[1], color[2], color[3]);
-    uint64_t glStart = platform::NowNs();
     renderer::Clear(ReadTarget(ctx.r3.u32), ctx.r4.u32, color, float(ctx.f1.f64), ctx.r8.u32);
-    gpu::profile.gl += platform::NowNs() - glStart;
     GUEST_ORIGINAL(82471D90)(ctx, base);
 }
 
@@ -967,9 +720,7 @@ GUEST_OVERRIDE(82478AD0)
         }
         // textura: fetch constant em +0x1C
         renderer::Texture t = ReadTexture(dest + 0x1C);
-        uint64_t glStart = platform::NowNs();
         renderer::Resolve(ReadTarget(device), t.address, t.width, t.height, (flags & 4) != 0);
-        gpu::profile.gl += platform::NowNs() - glStart;
     }
     GUEST_ORIGINAL(82478AD0)(ctx, base);
 }

@@ -821,3 +821,57 @@ A causa final do escuro era o **ClearF ler o stencil em r7**. O Z em f1 ocupa a 
 - **Proporção:** os arquivos declaram pixel 1:1, mas 512 de largura é vídeo do PS2 (512x448 em 4:3), então o pixel é 7:6. O logo sai em 4:3 e a abertura (512x320) em ~1,87:1.
 - **Ligação com o jogo** (`runtime/video.cpp`): Open inicia o player. vf10 responde 3 ("tocando") enquanto há vídeo. vf9 (Stop) encerra o player, e é por ele que o jogo pula o vídeo quando o botão é apertado (laço em 0x82338F.., leitura de botões 0x8242C8C0, parada 0x8242BAA0).
 - **Testes:** com `DMC3_INPUT_SCRIPT` os vídeos continuam sendo pulados. `DMC3_PLAY_VIDEOS` força tocar, e `DMC3_SKIP_VIDEOS` pula sempre.
+
+## 28. Desempenho em celulares mais fracos (2026-12-23)
+
+Motivo: issues #1, #2, #4 e #5 (Snapdragon 870 e 680, Helio G99). Nos logs, o tempo ia para o envio de buffers e para as chamadas ao driver, não para o código recompilado.
+
+**Renderizador em duas threads.** `runtime/renderer.cpp` (thread do jogo) grava o quadro inteiro numa lista de comandos (`runtime/render_queue.h`); `runtime/renderer_gl.cpp` (thread de desenho, dona do contexto GL) executa. Há até 2 quadros na fila. `DMC3_SINGLE_THREAD=1` volta ao modo de uma thread, para diagnóstico.
+
+- **Envio:** vértices, índices e constantes do quadro vão num envio só; dados que se repetem entre quadros ficam em buffers fixos. As constantes de cada shader são compactadas (só as lidas, em sequência) e só o trecho alterado é enviado.
+- **Resolves:** a textura do resolve passa a ser a própria textura da superfície, copiada só se o conteúdo antigo ainda for lido. Na luta da Missão 1, de 37 cópias possíveis por quadro sobram 10. Uma passada que cobre a tela inteira é reconhecida pela posição dos vértices (cópia direta ou multiplicada por uma matriz de constantes), e o conteúdo anterior é descartado (`glInvalidateFramebuffer`).
+- **Shaders:** o teste de alfa só existe nos programas que o usam (um `discard` desliga o teste de profundidade antecipado). No Android, os programas compilados ficam em disco.
+- **Resolução:** 50 a 150% de 1280x720, no menu do port (`resolucao.txt`, `DMC3_SCALE`).
+- **Pular quadros:** adaptativo. Com 50 ms artificiais por quadro desenhado (`DMC3_SLOW_TEST=50`), o jogo mantém 60 passos por segundo.
+
+**Recompilador.** `skip_msr` e `ctr`, `xer`, `reserved`, `cr` e `non_argument_as_local` ligados em `x360/DMC3_recomp.toml`: esses registradores viram variáveis locais. Dois cuidados: os funclets de SEH recebem o `r12` da função chamadora, então ele continua no `PPCContext` (mudança em `recompiler.cpp` e `ppc_context.h`); e `non_volatile_as_local` fica desligado, porque mais de 200 funções dependem dos registradores não voláteis da chamadora (ver a seção 29, que resolve isso com uma análise do programa inteiro).
+
+**Verificação.** Capturas da versão nova e da 1.2 no PC, com o mesmo roteiro: luta da Missão 1 com diferença média de até 0,002 (de 255); telas, jogo e pausa da Missão 3 idênticos. `DMC3_TEST_OVERWRITE=1` pinta de rosa tudo o que é descartado, para mostrar qualquer leitura indevida; `DMC3_GL_CHECK=1` consulta `glGetError` a cada comando. Testes de instruções (54), CRT (4.816 casos) e zlib (40) sem falhas. No Android, verificado só no emulador: falta medir em Mali e Adreno reais.
+
+**Celular emulado (2026-12-24).** Emulador com 4 GB e 4 núcleos: Android 15 (o APK ARM64 de publicação, por tradução de instruções) e Android 10 (x86_64). GPU do PC ou `-gpu swiftshader_indirect` (desenho por software, que faz o papel de uma GPU muito fraca e só oferece os mínimos do OpenGL ES 3.0).
+
+- **Vídeos ausentes derrubavam o jogo** (em todas as versões até a 1.2, inclusive a leve): sem `m01_s00.wmv`, o jogo não cria o objeto do vídeo e a abertura da Missão 1 lê um ponteiro nulo em `sub_8242BC60`. Agora `kernel_file.cpp` lista os 29 vídeos do disco mesmo quando faltam, e `video.cpp` os pula.
+- **Personagens invisíveis em GPUs com o mínimo de uniformes:** os shaders com ossos usam as 256 constantes do jogo mais o `wideScale`, e o OpenGL ES 3.0 só garante 256. Nesses shaders o `wideScale` passou a ir escrito no código (uma versão do programa por valor). No PC, imagem idêntica à anterior em 8 capturas, normal e widescreen.
+- **Triângulos alternados sumidos** com o SwiftShader 4.0 do emulador: defeito dele em faixas com `GL_PRIMITIVE_RESTART_FIXED_INDEX`. Com as faixas convertidas em triângulos avulsos, o cenário sai perfeito; o port não mudou.
+- **Processador lento** (tradução ARM, combate da Missão 1): 6 a 13 passos por segundo na 1.2, 30 a 32 na 1.3. **GPU lenta** (110 ms por quadro): 50 a 59 passos por segundo; com a resolução em 50%, 60.
+- 22 aberturas do zero, 13 delas sem o cache de programas: nenhuma tela preta.
+- No Android 10, o emulador só oferece OpenGL ES 3 com `-feature GLESDynamicVersion`; sem isso, `eglCreateContext` falha.
+
+## 29. Segunda rodada de desempenho (2026-12-24)
+
+Medido no PC, na luta da Missão 1, sem limite de quadros: de cerca de 700 para 1.100 quadros por segundo. O código do jogo caiu de 1,1 para 0,6 ms por quadro, a preparação dos desenhos de 0,3 para 0,2 ms, e o tráfego estimado nos alvos (cor e profundidade lidas e gravadas a cada passada, o gargalo das GPUs de celular) de 153 para 80 MB por quadro.
+
+**Registradores não voláteis como variáveis locais** (`scripts/x360_local_registers.py`, roda depois do XenonRecomp). Para cada função, a análise calcula os registradores r14-r31, f14-f31, v14-v31 e v64-v127 cujo valor de entrada ela usa (*dep*) e os que ela não devolve como recebeu (*leak*), propagando pelas chamadas até estabilizar. Um registrador só vira local se não estiver no *dep* nem no *leak* da função e das que ela chama. Resultado: 50.742 de 53.898 (94%) viram locais e 40.888 salvamentos e restaurações saem do código. Detalhes:
+
+- Só conta como salvamento o `std`/`stfd`/`stvx` do bloco de entrada com o registrador ainda intacto; funções folha usam as mesmas posições negativas da pilha para valores temporários.
+- `divw` define só os 32 bits baixos (os altos são indefinidos no PowerPC), então conta como escrita completa.
+- 8 bytes de dados de exceção (o endereço de `__C_specific_handler` e o da tabela) ficam antes de algumas funções e eram decodificados como instruções no fim da anterior.
+- Sobram 143 funções dependentes: funclets de SEH, `setjmp` (que salva o contexto inteiro) e rotinas de vídeo em assembly com parâmetros próprios. As que são alcançadas por ponteiro só aparecem nas tabelas de SEH, que nunca executam aqui.
+
+**Cópias de memória** (`runtime/guest_crt.cpp`). O `memcpy` (0x8258FCB0) e o `XMemCpyStreaming` (0x824699D0) do jogo eram 23% da thread dele; agora usam a libc. Se o destino está dentro da fonte e à frente dela, vale a original. `DMC3_CRT_TEST=1` compara as duas em 40.000 casos sorteados.
+
+**Preparação dos desenhos.** Hash dos vértices no formato do XXH3 (SSE/NEON) e leitura das constantes vetorizada.
+
+**Banda da GPU** (`renderer_gl.cpp`, `xenos_shader.cpp`). O relatório de desempenho mostra a estimativa em `alvos ~N MB`. Na luta, 0 cópias de textura por quadro (eram 10):
+
+- texturas divididas entre imagens com o mesmo conteúdo, copiadas só quando uma delas muda;
+- passadas de tela cheia que misturam com o próprio alvo fazem a mistura no shader, lendo a imagem anterior, e não carregam o alvo (o arredondamento pode diferir em 1 nível de 255);
+- cópias de uma imagem sobre si mesma e desenhos inteiramente encobertos pelo seguinte são pulados;
+- a profundidade só é ligada à passada que a usa, e um Clear de profundidade no meio da passada vai para o começo dela.
+
+**Verificação.** Com o mesmo ritmo, as capturas da luta são idênticas bit a bit às da versão sem as mudanças no processador; em relação à 1.3 anterior, a diferença máxima é de arredondamento (1 a 2 níveis). Resolução em 50% e 150%, janela larga, thread única, `DMC3_TEST_OVERWRITE` e `DMC3_GL_CHECK` sem erros. Sete partidas com comandos aleatórios (mais de 300 mil quadros: lutas, morte, continuar, salvar, carregar, seleção de missão, cenas em tempo real e a rua da Missão 2) sem falhas.
+
+- **Cenas em tempo real (abertura da Missão 3):** no mesmo número de quadro, a antiga e a nova diferem. Não é erro de conta: a nova chega à cena 3 quadros antes. Com esse deslocamento, os 12 quadros comparados são idênticos bit a bit. Duas partidas da mesma versão também podem diferir assim, então compare capturas de cenas procurando o quadro correspondente.
+- **Emulador (Android 15):** o APK x86_64 fez 60 passos por segundo com `DMC3_GL_CHECK=1`, sem erros de GL. O APK ARM64, por tradução, passou de 18,4 para cerca de 20,6 quadros/s numa rodada e de 12,5 para 19,5 em outra. A medição é ruidosa e só indica a direção. **Nenhum celular real foi medido.**
+
+**Janela de teste.** `DMC3_WINDOW=<L>x<A>[±x±y]` agora aceita a posição. O `scripts/dev/iter.ps1` abre o jogo no monitor secundário, quando há um, sem pegar o foco.

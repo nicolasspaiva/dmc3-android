@@ -10,6 +10,8 @@
 
 GUEST_DECLARE_ORIGINAL(82582580);   // png_error(png_struct*, const char* message)
 GUEST_DECLARE_ORIGINAL(824368D0);
+GUEST_DECLARE_ORIGINAL(8258FCB0);
+GUEST_DECLARE_ORIGINAL(824699D0);
 
 namespace
 {
@@ -125,6 +127,42 @@ namespace
     constexpr uint32_t GuestMemset = 0x825901E0;   // memset(dest, value, count) do CRT do jogo
     constexpr uint32_t GuestMemcpy = 0x8258FCB0;   // memcpy(dest, src, count)
 
+    // as cópias nativas (guest_crt.cpp) contra as originais: tamanhos, alinhamentos e sobreposições sorteados
+    void RunCopyTest(const PPCContext& ctx)
+    {
+        struct Copy { const char* name; uint32_t address; PPCFunc* original; };
+        const Copy copies[] = { { "memcpy", GuestMemcpy, GUEST_ORIGINAL(8258FCB0) }, { "XMemCpyStreaming", 0x824699D0, GUEST_ORIGINAL(824699D0) } };
+        constexpr uint32_t Size = 0x8000;
+        uint32_t area = kernel::AllocPhysical(Size, 0x100);
+        uint8_t* a = kernel::Guest<uint8_t>(area);
+        std::vector<uint8_t> before(Size), expected(Size);
+        uint32_t seed = 1;
+        auto random = [&](uint32_t limit) { seed = seed * 1103515245 + 12345; return (seed >> 8) % limit; };
+        int failures = 0, cases = 0;
+        for (const Copy& copy : copies)
+            for (int i = 0; i < 20000; i++, cases++)
+            {
+                uint32_t count = random(i % 4 ? 700 : 9000);
+                uint32_t src = random(Size - count), dest = random(Size - count);
+                if (i % 8 == 0)   // perto da fonte: quase sempre sobreposto
+                    dest = std::min(src + random(300), Size - count);
+                for (uint8_t& b : before)
+                    b = uint8_t(random(256));
+                memcpy(a, before.data(), Size);
+                PPCContext call = ctx;
+                call.r3.u64 = area + dest;
+                call.r4.u64 = area + src;
+                call.r5.u64 = count;
+                copy.original(call, kernel::Base);
+                memcpy(expected.data(), a, Size);
+                memcpy(a, before.data(), Size);
+                uint32_t result = kernel::CallGuest(ctx, copy.address, { area + dest, area + src, count });
+                if ((result != area + dest || call.r3.u32 != result || memcmp(expected.data(), a, Size)) && failures++ < 20)
+                    fprintf(stderr, "[crt-test] %s(%X, %X, %u) difere da original\n", copy.name, dest, src, count);
+            }
+        fprintf(stderr, "[crt-test] cópias nativas: %d diferenças em %d casos\n", failures, cases);
+    }
+
     // DMC3_CRT_TEST: memset e memcpy do jogo para todos os tamanhos de 0 a 300 e 8 alinhamentos
     void RunCrtTest(const PPCContext& ctx)
     {
@@ -160,6 +198,7 @@ namespace
                     }
                 }
         fprintf(stderr, "[crt-test] %d falhas em %d casos\n", failures, 2 * 8 * 301);
+        RunCopyTest(ctx);
     }
 }
 

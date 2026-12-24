@@ -162,6 +162,8 @@ def main():
     for mn, (ops, body, p) in sorted(found.items()):
         fn = 't_' + re.sub(r'\W', '_', mn)
         code = '\n'.join(re.sub(r'goto loc_[0-9A-F]+;', 'taken = true;', l) for l in body)
+        # registradores que o recompilador deixou em variáveis locais voltam para o contexto
+        code = re.sub(r'(?<![\w.])(ctr|xer|reserved|cr[0-7]|[rfv]\d+)\b', r'ctx.\1', code)
         out.append(f'// {mn} {ops}\nstatic void {fn}(PPCContext& __restrict ctx, uint8_t* base, bool& taken)\n{{\n'
                    f'\tPPCRegister temp{{}}; PPCVRegister vTemp{{}}; uint32_t ea{{}}; (void)temp; (void)vTemp; (void)ea; (void)taken;\n{code}\n}}\n')
         kind, check = REF[mn]

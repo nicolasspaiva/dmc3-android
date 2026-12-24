@@ -33,8 +33,8 @@ namespace
     // chamada indireta para um endereço que não é início de função recompilada
     PPC_FUNC(UnknownFunction)
     {
-        fprintf(stderr, "\n[crash] chamada indireta para 0x%08X, que não é uma função recompilada (ctr=%08X, retorno em %08X)\n",
-            ctx.ctr.u32, ctx.ctr.u32, uint32_t(ctx.lr));
+        fprintf(stderr, "\n[crash] chamada indireta para um endereço que não é uma função recompilada (retorno em %08X)\n",
+            uint32_t(ctx.lr));
         fflush(stderr);
         std::_Exit(4);
     }

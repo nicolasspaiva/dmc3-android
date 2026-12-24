@@ -2,7 +2,7 @@
 // START e BACK. Os toques chegam pelo SDL (vários dedos ao mesmo tempo) e viram um Gamepad que input.cpp
 // soma ao do controle físico. Um botão discreto no topo (entre BACK e START) esconde ou mostra os controles,
 // e a escolha fica gravada; quando um controle físico é usado eles somem sozinhos, e um toque os traz de volta.
-// A engrenagem embaixo, no meio, abre o menu do port: modo de tela, controles na tela, edição do layout (arrastar
+// A engrenagem embaixo, no meio, abre o menu do port: modo de tela, resolução, controles na tela, edição do layout (arrastar
 // e redimensionar cada botão; gravado em layout.txt) e restaurar o layout padrão.
 // No PC, DMC3_TOUCH=1 liga os controles na tela (o mouse simula o toque) para testar o layout.
 #pragma once
@@ -25,6 +25,8 @@ namespace touch
     bool PadByLabel();
     // pular quadros quando o jogo atrasa (renderer_gl.cpp), para a imagem não ficar para trás do áudio; no menu
     bool FrameSkip();
+    // resolução do desenho em relação à do console (1280x720): 1 = 100%; no menu, gravada em resolucao.txt
+    float ResolutionScale();
 
     // triângulos do desenho dos controles em pixels da janela: x, y, r, g, b, a por vértice
     void BuildOverlay(int windowWidth, int windowHeight, std::vector<float>& vertices);

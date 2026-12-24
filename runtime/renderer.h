@@ -1,6 +1,13 @@
-// Renderizador nativo (SDL3 + OpenGL 3.3 no PC; a mesma lógica vai para OpenGL ES 3 no Android).
+// Renderizador nativo (SDL3 + OpenGL 3.3 no PC e OpenGL ES 3 no Android).
 // Recebe os desenhos que a camada gpu.cpp intercepta, já com o estado lido do device do jogo e os shaders
 // traduzidos para GLSL (xenos_shader.h).
+//
+// Em duas partes:
+//   - renderer.cpp, na thread do jogo: grava cada quadro numa lista de comandos (render_queue.h), com os vértices,
+//     índices, constantes e texturas que mudaram já copiados da memória do console;
+//   - renderer_gl.cpp, na thread de desenho: executa a lista no OpenGL e apresenta.
+// Assim o código do jogo de um quadro roda ao mesmo tempo que o desenho do anterior, e tudo o que muda por quadro vai
+// para a GPU num envio só.
 //
 // Imagens: render targets e texturas resolvidas são guardados com a linha 0 em cima, como na memória do
 // console (o shader de vértice gerado inverte o y). Só a apresentação na janela desfaz a inversão.
@@ -29,12 +36,13 @@ namespace renderer
     struct BlendState
     {
         bool enable = false;
-        uint32_t control = 0;   // RB_BLENDCONTROL: src 0-4, op 5-7, dest 8-12, e o mesmo para alfa em 16-28
         bool separateAlpha = false;
         bool alphaTest = false;
+        uint32_t control = 0;   // RB_BLENDCONTROL: src 0-4, op 5-7, dest 8-12, e o mesmo para alfa em 16-28
         uint32_t alphaFunc = 7; // 0 never .. 7 always
         float alphaRef = 0;
         float constant[4] = { 0, 0, 0, 0 };   // cor constante do blend (D3DRS_BLENDFACTOR; RB_BLEND_RED..ALPHA)
+        bool operator==(const BlendState&) const = default;
     };
 
     // stencil (RB_DEPTHCONTROL e RB_STENCILREFMASK[_BF]); índice 0 = frente, 1 = verso. Comparações como o depthFunc;
@@ -45,6 +53,7 @@ namespace renderer
         bool enable = false;
         uint8_t func[2] = { 7, 7 }, fail[2] = {}, depthFail[2] = {}, pass[2] = {};
         uint8_t ref[2] = {}, mask[2] = { 0xFF, 0xFF }, writeMask[2] = { 0xFF, 0xFF };
+        bool operator==(const StencilState&) const = default;
     };
 
     struct RenderState
@@ -52,11 +61,12 @@ namespace renderer
         BlendState blend;
         StencilState stencil;
         bool depthTest = false, depthWrite = false;
-        uint32_t depthFunc = 7;   // como o alphaFunc
         bool cullFront = false, cullBack = false, frontIsCW = true;
-        uint32_t colorMask = 0xF; // RGBA
         bool viewport = false;    // senão, o render target inteiro
+        uint32_t depthFunc = 7;   // como o alphaFunc
+        uint32_t colorMask = 0xF; // RGBA
         float viewportX = 0, viewportY = 0, viewportW = 0, viewportH = 0, depthMin = 0, depthMax = 1;
+        bool operator==(const RenderState&) const = default;
     };
 
     // render target atual: superfícies do jogo (endereço do objeto) e o tamanho
@@ -65,53 +75,42 @@ namespace renderer
         uint32_t color = 0, depth = 0;
         uint32_t width = 1280, height = 720;
         uint32_t depthWidth = 0, depthHeight = 0;   // tamanho da superfície de profundidade (0 = o mesmo da cor)
+        bool operator==(const Target&) const = default;
     };
 
-    // vértices de um atributo já convertidos para vec4 (gpu.cpp guarda e reaproveita enquanto a memória do console não
-    // muda). version muda quando data muda; o renderer mantém o buffer do GL e só reenvia quando a versão mudou
-    struct VertexStream
+    // de onde vem um atributo de vértice na memória do console
+    struct VertexSource
     {
-        std::vector<float> data;
-        uint32_t version = 0;
-        uint32_t glBuffer = 0, glVersion = ~0u;
-        // dados que mudam (DrawVerticesUP, ou vértices que o jogo reescreve): vão para um conjunto de buffers que gira;
-        // os que se repetem iguais em quadros seguidos ganham buffer próprio
-        bool transient = false;
-        uint32_t ringOffset = 0, ringVersion = ~0u, ringGeneration = 0;   // buffer do conjunto, versão e número do envio
+        uint32_t base = 0;        // endereço do vértice 0
+        uint32_t endian = 2;      // troca de bytes do fetch constant (0 nenhuma, 1 8in16, 2 8in32, 3 16in32)
+        bool immediate = false;   // DrawVerticesUP: vale só para este desenho
     };
 
-    // índices de um desenho (0xFFFFFFFF reinicia a tira), com o mesmo esquema de versão
-    struct IndexStream
+    struct IndexSource
     {
-        std::vector<uint32_t> data;
-        uint32_t version = 0;
-        uint32_t glBuffer = 0, glVersion = ~0u;
-        uint32_t glPrimitive = 0, glCount = 0;   // quads viram triângulos ao enviar: guarda a forma enviada
+        uint32_t address = 0;     // primeiro índice (big-endian); 0 = desenho sem índices
+        uint32_t count = 0;
+        uint32_t baseVertex = 0;
+        bool wide = false;        // 32 bits; 0xFFFF / 0xFFFFFFFF reiniciam a tira
     };
-
-    // libera o buffer do GL de um fluxo que saiu da cache
-    void Forget(VertexStream& stream);
-    void Forget(IndexStream& stream);
 
     struct DrawCall
     {
-        const xenos::Shader* vs = nullptr;
+        const xenos::Shader* vs = nullptr;           // continuam válidos até o fim do programa
         const xenos::Shader* ps = nullptr;
         uint64_t vsKey = 0, psKey = 0;               // identificam os shaders (para o cache de programas)
-        const VertexStream* streams[16] = {};        // atributo i do shader: vertexCount vec4
-        uint32_t streamOffsets[16] = {};             // em bytes dentro do fluxo (os desenhos UP juntam tudo num só)
-        uint32_t vertexCount = 0;
-        const IndexStream* indices = nullptr;        // nulo: desenha os vértices em ordem
+        VertexSource streams[16];                    // um por vfetch do shader de vértice
+        uint32_t first = 0, vertexCount = 0;         // sem índices
+        IndexSource indices;
         uint32_t primitive = 4;                      // tipo da Xenos: 4 lista, 5 leque, 6 tira de triângulos, 13 quads
-        const float* vsConstants = nullptr;          // 256 vec4
-        const float* psConstants = nullptr;
+        const float* constants = nullptr;            // as faixas do vs e depois as do ps (Shader::ranges), em sequência
         uint32_t bools[8] = {};
         Texture textures[32];                        // pelos fetch constants usados pelo pixel shader
         RenderState state;
         Target target;
     };
 
-    // tudo isto roda na thread que desenha (a thread principal do jogo)
+    // tudo isto roda na thread que desenha no console (a thread principal do jogo)
     void EnsureWindow();
     void Draw(const DrawCall& call);
     // este quadro está sendo pulado (o jogo atrasou): os desenhos não precisam nem ser preparados
@@ -121,7 +120,8 @@ namespace renderer
     // copia o render target (ou a profundidade) para a textura do jogo em destAddress (o que o D3DDevice_Resolve faz
     // pela EDRAM)
     void Resolve(const Target& target, uint32_t destAddress, uint32_t destWidth, uint32_t destHeight, bool depth);
-    // mostra a textura do front buffer (endereço da última textura resolvida que o Swap recebeu)
+    // fim do quadro: entrega a lista para a thread de desenho, que mostra a textura do front buffer (endereço da última
+    // textura resolvida que o Swap recebeu)
     void Present(uint64_t frame, uint32_t frontBuffer);
     // grava <DMC3_SCREENSHOT_DIR>/<nome>.rgba na próxima apresentação (diagnóstico)
     void RequestScreenshot(const char* name);

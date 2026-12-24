@@ -1,0 +1,15 @@
+dmc3-android
+Copyright 2026 nicolasspaiva
+https://github.com/nicolasspaiva/dmc3-android
+
+Licensed under the Apache License, Version 2.0 (see the LICENSE file).
+
+The license covers the original code and documentation of this project. It does not cover:
+
+- Devil May Cry 3, its files, its executable, the code generated from that executable, or the
+  Devil May Cry name, logo and artwork, including the launcher icon in
+  android/app/src/main/res/mipmap-*. They belong to Capcom.
+- Third-party components, which keep their own licenses:
+  - SDL3, including android/app/src/main/java/org/libsdl/app (zlib license)
+  - FFmpeg (LGPL)
+  - XenonRecomp (MIT), with simde (MIT) and tiny-AES-c (public domain)

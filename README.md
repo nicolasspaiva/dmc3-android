@@ -21,7 +21,7 @@ Na página de [Releases](../../releases) há duas versões. Elas só diferem nas
 | | **DMC3-completo.apk** | **DMC3-leve.apk** |
 |---|---|---|
 | Cutscenes em vídeo (abertura, finais, cenas pré-renderizadas) | **tocam** | são **puladas** |
-| Tamanho do APK | ~32 MB | ~28 MB |
+| Tamanho do APK | ~26 MB | ~22 MB |
 | Arquivos do jogo para copiar | `DMC3.xex` + `Media/` **com** `Media/wmv/` | `DMC3.xex` + `Media/` **sem** `Media/wmv/` |
 | Espaço total no celular | **~2,2 GB** | **~1,1 GB** |
 
@@ -112,8 +112,8 @@ DMC3/
 - **Compatibilidade:** o `save.bin` é o mesmo formato do jogo. Um save criado pelo port no PC funciona no celular e
   vice-versa (basta copiar a pasta `SaveGame`).
 
-As **configurações do port** (modo de tela, layout dos botões, controles visíveis, padrão do controle, pular quadros) ficam dentro do
-app. Elas voltam ao padrão se o app for desinstalado. Os saves não são afetados.
+As **configurações do port** (modo de tela, resolução, layout dos botões, controles visíveis, padrão do controle, pular
+quadros) ficam dentro do app. Elas voltam ao padrão se o app for desinstalado. Os saves não são afetados.
 
 **Vindo de uma versão de teste antiga?** Elas guardavam tudo em `Android/data/org.dmc3port/files`. Na primeira
 abertura desta versão, o app move sozinho os arquivos e os saves de lá para a pasta `DMC3`.
@@ -133,11 +133,14 @@ abertura desta versão, o app move sozinho os arquivos e os saves de lá para a 
 
 - **Tela:** preencher (estica), 16:9 (faixas pretas), zoom ou **widescreen** (campo de visão aberto até a largura do
   celular, sem esticar os personagens).
+- **Resolução:** 50% (360p), 60% (432p), 75% (540p), 85% (612p), **100% (720p, a original e o padrão)** ou 150% (1080p).
+  Diminuir alivia a GPU em celulares mais fracos; 150% deixa a imagem mais nítida nos mais fortes. A troca vale na hora,
+  sem reiniciar. Os controles e o menu do port continuam na resolução da tela.
 - **Controles na tela:** visíveis ou ocultos.
 - **Botões do controle:** posição Xbox ou letras.
 - **Pular quadros:** automático (padrão) ou desligado. Num celular que não aguenta 60 quadros/s numa cena pesada, o
-  app deixa de desenhar alguns quadros, no máximo um a cada dois, para o jogo não ficar mais lento que o relógio. Assim
-  as falas e a música das cutscenes em tempo real continuam sincronizadas com a imagem.
+  app deixa de desenhar alguns quadros, tantos quantos forem precisos (até seis seguidos), para o jogo não ficar mais
+  lento que o relógio. Assim as falas e a música das cutscenes em tempo real continuam sincronizadas com a imagem.
 - **Editar layout dos botões:** arraste cada botão. Toque num botão e use − / + para mudar o tamanho, depois **Pronto**.
 - **Restaurar layout padrão.**
 
@@ -152,7 +155,7 @@ abertura desta versão, o app move sozinho os arquivos e os saves de lá para a 
 | As cutscenes não aparecem | Na versão leve isso é esperado. Na completa, confira a pasta `DMC3/Media/wmv/`. |
 | Áudio fora de sincronia nas cutscenes em tempo real | Deixe **Pular quadros** em automático no menu da engrenagem. |
 | O app fecha ao abrir | Envie o arquivo `DMC3/dmc3_log.txt` ao abrir uma issue. |
-| Desempenho baixo | Envie o `DMC3/dmc3_log.txt` numa issue: a cada 2 s ele registra os quadros/s e o tempo de cada parte do quadro (jogo, preparação, GL, apresentação). |
+| Desempenho baixo | Diminua a **Resolução** no menu da engrenagem. Se não resolver, envie o `DMC3/dmc3_log.txt` numa issue: a cada 2 s ele registra os quadros/s e o tempo de cada parte do quadro (jogo, preparação, GL, troca). |
 
 ---
 
@@ -163,10 +166,21 @@ O código recompilado é gerado a partir do **seu** `DMC3.xex` e não fica no re
 
 1. `scripts/xex_extract.py x360/DMC3.xex x360/DMC3.pe`: gera o PE.
 2. `tools/build_xenonrecomp.bat` e o XenonRecomp com `x360/DMC3_recomp.toml`: geram `recomp/ppc/`.
-3. `tools/build_ffmpeg_android.sh`: compila o FFmpeg mínimo para o Android (só para a versão completa).
-4. Em `android/`, rode `gradlew assembleCompletoRelease -Pabis=arm64-v8a` (ou `assembleLeveRelease`).
+3. `scripts/x360_local_registers.py`: transforma os registradores não voláteis em variáveis locais (o jogo fica bem mais leve no processador).
+4. `tools/build_ffmpeg_android.sh`: compila o FFmpeg mínimo para o Android (só para a versão completa).
+5. Em `android/`, rode `gradlew assembleCompletoRelease -Pabis=arm64-v8a` (ou `assembleLeveRelease`).
 
 Detalhes técnicos da recompilação estão em [RELATORIO_REA_DMC3.md](RELATORIO_REA_DMC3.md).
+
+---
+
+## Licença
+
+O código e a documentação deste projeto estão sob a [Apache License 2.0](LICENSE): você pode usar, modificar e
+distribuir, inclusive em outros ports, desde que mantenha os avisos de autoria e o arquivo [NOTICE](NOTICE).
+
+A licença não vale para o jogo nem para a arte e a marca da Capcom (inclusive o ícone do app). Os componentes de
+terceiros seguem as próprias licenças: SDL3 (zlib), FFmpeg (LGPL) e XenonRecomp (MIT).
 
 ---
 

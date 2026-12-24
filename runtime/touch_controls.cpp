@@ -93,6 +93,11 @@ namespace
     // da Nintendo o A fica à direita); gravado em controle.txt
     bool padLabels = false;
     bool frameSkip = true;   // pular quadros quando atrasa (pular_quadros.txt)
+    // resolução do desenho, em % da original de 1280x720 (resolucao.txt); múltiplos de 5 dão tamanhos inteiros em todas as
+    // superfícies do jogo (1280x720, 640x360, 320x180)
+    const int Scales[] = { 50, 60, 75, 85, 100, 150 };
+    constexpr int ScaleCount = int(sizeof(Scales) / sizeof(Scales[0]));
+    int resolution = 100;
     bool autoHidden = false;   // escondidos porque um controle físico está conectado ou foi usado
     bool loaded = false;
     float aspect = 16.0f / 9;   // largura / altura da janela, para medir distâncias em unidades da altura
@@ -113,7 +118,7 @@ namespace
     };
 
     // itens do menu, um por linha
-    enum MenuItem { ItemMode, ItemControls, ItemPad, ItemSkip, ItemEdit, ItemReset, ItemClose, ItemCount };
+    enum MenuItem { ItemMode, ItemScale, ItemControls, ItemPad, ItemSkip, ItemEdit, ItemReset, ItemClose, ItemCount };
     constexpr float MenuWidth = 0.72f, RowHeight = 0.10f, RowGap = 0.015f;
 
     Rect MenuRow(int i)
@@ -144,6 +149,12 @@ namespace
         switch (i)
         {
         case ItemMode: return std::string("Tela: ") + ModeNames[displayMode];
+        case ItemScale:
+        {
+            char text[64];
+            snprintf(text, sizeof(text), "Resolução: %d%% (%dp)", resolution, 720 * resolution / 100);
+            return text;
+        }
         case ItemControls: return userHidden ? "Controles na tela: ocultos" : "Controles na tela: visíveis";
         case ItemPad: return padLabels ? "Botões do controle: letras" : "Botões do controle: posição Xbox";
         case ItemSkip: return frameSkip ? "Pular quadros: automático" : "Pular quadros: desligado";
@@ -189,6 +200,13 @@ namespace
             fclose(f);
             frameSkip = strncmp(text, "desligado", 9) != 0;
         }
+        if (FILE* f = fopen(SettingsPath("resolucao.txt").c_str(), "r"))
+        {
+            int value;
+            if (fscanf(f, "%d", &value) == 1 && std::find(Scales, Scales + ScaleCount, value) != Scales + ScaleCount)
+                resolution = value;
+            fclose(f);
+        }
         if (FILE* f = fopen(SettingsPath("tela.txt").c_str(), "r"))
         {
             char text[32] = {};
@@ -220,6 +238,9 @@ namespace
             for (int i = 0; i < ModeCount; i++)
                 if (strcmp(forced, ModeNames[i]) == 0)
                     displayMode = i;
+        // DMC3_SCALE=<%>: força a resolução (testes no PC)
+        if (const char* forced = getenv("DMC3_SCALE"))
+            resolution = std::clamp(atoi(forced), 25, 200);
     }
 
     void Save()
@@ -313,6 +334,19 @@ namespace
             displayMode = (displayMode + 1) % ModeCount;
             SaveMode();
             fprintf(stderr, "[input] modo de tela: %s\n", ModeNames[displayMode]);
+            break;
+        case ItemScale:
+            // da atual para a menor seguinte; depois da menor, volta para a maior
+            {
+                int i = int(std::find(Scales, Scales + ScaleCount, resolution) - Scales);
+                resolution = Scales[(i + ScaleCount - 1) % ScaleCount];
+            }
+            if (FILE* f = fopen(SettingsPath("resolucao.txt").c_str(), "w"))
+            {
+                fprintf(f, "%d\n", resolution);
+                fclose(f);
+            }
+            fprintf(stderr, "[input] resolução: %d%%\n", resolution);
             break;
         case ItemControls:
             userHidden = !userHidden;
@@ -540,6 +574,13 @@ namespace touch
         return frameSkip;
     }
 
+    float ResolutionScale()
+    {
+        std::lock_guard guard(lock);
+        Load();
+        return float(resolution) / 100;
+    }
+
     bool PadByLabel()
     {
         std::lock_guard guard(lock);
@@ -689,6 +730,14 @@ namespace touch
         if (menuOpen)
         {
             rect({ 0, 0, 1, 1 }, 0.0f, 0.0f, 0.0f, 0.55f);
+            // numa tela mais quadrada, a letra diminui até a linha mais comprida caber
+            size_t longest = 1;
+            for (int i = 0; i < ItemCount; i++)
+            {
+                std::string s = MenuText(i);
+                longest = std::max<size_t>(longest, std::count_if(s.begin(), s.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+            }
+            pixel = std::clamp(std::floor(MenuWidth * w / (longest * 8 + 8)), 1.0f, pixel);
             for (int i = 0; i < ItemCount; i++)
             {
                 Rect r = MenuRow(i);

@@ -1,4 +1,14 @@
 // Base dos testes gerados por gen_insn_tests.py.
+// o contexto completo, mesmo quando o jogo é gerado com registradores em variáveis locais: o gerador devolve ao ctx
+// os registradores dos trechos
+#include <ppc_config.h>
+#undef PPC_CONFIG_CTR_AS_LOCAL
+#undef PPC_CONFIG_XER_AS_LOCAL
+#undef PPC_CONFIG_RESERVED_AS_LOCAL
+#undef PPC_CONFIG_SKIP_MSR
+#undef PPC_CONFIG_CR_AS_LOCAL
+#undef PPC_CONFIG_NON_ARGUMENT_AS_LOCAL
+#undef PPC_CONFIG_NON_VOLATILE_AS_LOCAL
 #include <ppc_context.h>
 #include <algorithm>
 #include <cmath>
@@ -95,7 +105,12 @@ static int run_all(const Test* tests, size_t count)
         {
             static PPCContext pre, ctx;
             randomize_regs(pre, tests[t].mode);
-            for (auto& b : M) b = uint8_t(rng());
+            // a memória muda a cada 16 iterações (os endereços mudam em todas): sortear 128 KB por iteração levava minutos
+            for (size_t i = 0; iter % 16 == 0 && i < memSize; i += 8)
+            {
+                uint64_t w = rng();
+                memcpy(&M[i], &w, 8);
+            }
             ctx = pre;
             mem = M;
             bool taken = false;
